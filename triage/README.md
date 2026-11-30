@@ -53,7 +53,7 @@ Kernel state is collected first, then fencing config, crashdumps, and the ScoutF
 | `meminfo-start.txt` / `meminfo-end.txt` | `/proc/meminfo` |
 | `cpuinfo.txt` | `/proc/cpuinfo` |
 | `vmstat-start.txt` / `vmstat-end.txt` | `/proc/vmstat` counters |
-| `scoutfs-counters-start.txt` / `scoutfs-counters-end.txt` | ScoutFS counters (sysfs counters dir, or debugfs counters file on older builds) |
+| `scoutfs-counters-start.txt` / `scoutfs-counters-end.txt` | ScoutFS counters for every mounted filesystem, as `f.FSID.r.RID/counter value` (sysfs counters dirs, or debugfs counters files on older builds); `scoutfs-statfs.txt` maps fsids to mount points |
 | `sysfs/` | Full ScoutFS sysfs tree (`/sys/fs/scoutfs`), read file-by-file |
 | `debugfs/` | Full ScoutFS debugfs tree (`/sys/kernel/debug/scoutfs`), read file-by-file; lock state (`server_locks`, `client_locks`, `messages`, `connections`, `server_lock_stats`) first |
 | `etc/scoutfs/` | Fencing configuration (incl. the `SCOUTFS_FENCED_RUN` file) |
@@ -110,7 +110,7 @@ Kernel state is collected first, then fencing config, crashdumps, and the ScoutF
 | File | Description |
 |---|---|
 | `vmstat-delta.txt` | Key page cache metrics (refaults, reclaim, faults, dirty, writeback) |
-| `scoutfs-counters-delta.txt` | Non-zero ScoutFS counter changes |
+| `scoutfs-counters-delta.txt` | Non-zero ScoutFS counter changes, per filesystem |
 | `fc-stats-delta.txt` | Non-zero FC host statistic changes |
 | `net-counters-delta.txt` | Non-zero TCP/IP counter changes (retransmits, drops, resets) |
 | `scsi-stats-delta.txt` | Non-zero tape and SCSI device counter changes |

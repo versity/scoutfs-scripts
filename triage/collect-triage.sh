@@ -621,17 +621,13 @@ calculate_counter_delta() {
     echo "# Counter delta (end - start)"
     echo "#"
 
-    while IFS=' ' read -r name start_val; do
-        local end_val
-        end_val=$(grep "^${name} " "$end_file" 2>/dev/null | awk '{print $2}')
-
-        if [[ -n "$end_val" ]]; then
-            local delta=$((end_val - start_val))
-            if [[ $delta -ne 0 ]]; then
-                printf "%-40s %15d\n" "$name" "$delta"
-            fi
-        fi
-    done < "$start_file"
+    # One pass: a grep per counter is thousands of processes with several
+    # filesystems mounted. Non-numeric values are skipped.
+    awk 'NR == FNR { if ($2 ~ /^-?[0-9]+$/) s[$1] = $2; next }
+         ($1 in s) && $2 ~ /^-?[0-9]+$/ {
+             d = $2 - s[$1]
+             if (d != 0) printf "%-60s %15d\n", $1, d
+         }' "$start_file" "$end_file"
 }
 
 # Collect FC host statistics
@@ -1361,28 +1357,35 @@ snapshot_scsi_stats() {
     done
 }
 
-# Snapshot ScoutFS counters to a "name value" file for delta computation.
-# Prefers the sysfs counters directory (one file per counter, current
-# layout); falls back to a single debugfs counters file (older layout).
+# Snapshot ScoutFS counters to a "name value" file for delta computation,
+# one line per counter per mounted filesystem, named "<f.FSID.r.RID>/<counter>"
+# (scoutfs-statfs.txt maps fsids to mount points). Every filesystem, not just
+# the first: a node with four mounts had its stall on the fourth.
+# Prefers the sysfs counters directories (one file per counter, current
+# layout); falls back to the debugfs counters files (older layout).
 snapshot_scoutfs_counters() {
     local out="$1"
-    local ctr_dir
-    ctr_dir=$(find /sys/fs/scoutfs -mindepth 2 -maxdepth 2 -type d -name counters 2>/dev/null | head -1)
-    if [[ -n "$ctr_dir" ]]; then
-        local f
+    local ctr_dir inst f found=false
+    : > "$out"
+    while IFS= read -r ctr_dir; do
+        [[ -n "$ctr_dir" ]] || continue
+        found=true
+        inst=$(basename "$(dirname "$ctr_dir")")
         for f in "$ctr_dir"/*; do
             [[ -f "$f" ]] || continue
-            printf '%s %s\n' "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
-        done > "$out"
-        return 0
-    fi
+            printf '%s/%s %s\n' "$inst" "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
+        done >> "$out"
+    done < <(find /sys/fs/scoutfs -mindepth 2 -maxdepth 2 -type d -name counters 2>/dev/null | sort)
+    $found && return 0
 
-    local scoutfs_debug
-    if scoutfs_debug=$(get_scoutfs_debug_path) && [[ -f "$scoutfs_debug/counters" ]]; then
-        cat "$scoutfs_debug/counters" > "$out" 2>&1
-        return 0
-    fi
-    return 1
+    local d
+    for d in /sys/kernel/debug/scoutfs/*/; do
+        [[ -f "$d/counters" ]] || continue
+        found=true
+        inst=$(basename "$d")
+        awk -v p="$inst/" 'NF >= 2 { print p $1, $2 }' "$d/counters" >> "$out" 2>/dev/null
+    done
+    $found
 }
 
 # Check if pprof port is responding
