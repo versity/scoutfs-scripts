@@ -14,7 +14,7 @@ sudo ./collect-triage.sh --duration 300 --no-sos
 # Without the scoutfs trace (e.g. trace-cmd unavailable)
 sudo ./collect-triage.sh --no-trace --duration 120
 
-# Auto-install missing utilities
+# Install any missing utilities, then collect
 sudo ./collect-triage.sh --install
 ```
 
@@ -26,6 +26,16 @@ sudo ./collect-triage.sh --install
 - **Disk space:** At least 4 GB free on local disk for the output directory (`/var/tmp` by default). The script refuses to start with less. See [Disk space](#disk-space) for how it keeps the capture from filling the disk.
 - **Optional utilities:** `vmstat` (`procps-ng`), `iostat`/`sar` (`sysstat`), `iotop`, `turbostat` (`kernel-tools`), `perf`, `lsscsi`, `ethtool`, `sos`, `curl`. None are required — if missing, that collector is skipped and the rest of the triage data is still collected.
 
+### Installing the utilities
+
+`--install` installs any missing utilities the run needs with `dnf` (or `yum`), then collects. It needs root and access to the BaseOS and AppStream repositories. On a node that is already in trouble, `dnf` can stall on unreachable repositories or hung storage, so `--install` gives up on it after 10 minutes and collects without the missing tools (see `steps.log`).
+
+Installing the utilities ahead of time, for example when the system is deployed, avoids this. It is also the way to go on a node without repository access:
+
+```bash
+dnf install -y trace-cmd perf kernel-tools sysstat iotop procps-ng lsscsi ethtool sos curl
+```
+
 ## Options
 
 | Option | Description |
@@ -36,7 +46,7 @@ sudo ./collect-triage.sh --install
 | `--no-trace` | Disable the ScoutFS trace (one of the most important triage artifacts; only skip if trace-cmd is unavailable). |
 | `--output DIR` | Output directory; use local disk, not a ScoutFS mount (default: `/var/tmp/triage-HOSTNAME-YYYYMMDD-HHMMSS`) |
 | `--scoutfs-mount PATH` | ScoutFS mount point (default: auto-detect from `/proc/mounts`) |
-| `--install` | Auto-install missing utilities via `dnf` (requires root) |
+| `--install` | Install missing utilities via `dnf` before collecting (requires root; abandoned after 10 minutes) |
 | `--no-pprof` | Skip ScoutAM Go profiling |
 | `--no-sos` | Skip SOS report collection (saves several minutes) |
 | `--no-perf-top` | Skip perf CPU sampling (`perf-top.log.gz`) |
@@ -149,6 +159,8 @@ The script creates a timestamped directory and a corresponding `.tar.gz` tarball
 /var/tmp/triage-HOSTNAME-20260123-143022/
 /var/tmp/triage-HOSTNAME-20260123-143022.tar.gz
 ```
+
+If any utilities were missing, the script warns at the start and again after the tarball is created, with the `dnf install` command to fix it. The list is also saved in `missing-utils.txt` in the capture.
 
 Press `Ctrl+C` to stop collection early -- end snapshots and the tarball are still generated via the cleanup trap.
 

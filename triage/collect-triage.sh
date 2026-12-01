@@ -18,6 +18,7 @@ TRACE_ENABLED=true
 OUTPUT_DIR=""
 SCOUTFS_MOUNT=""
 INSTALL_MISSING=false
+INSTALL_TIMEOUT_SECS=600
 PPROF_ENABLED=true
 SOS_ENABLED=true
 SCHEDULER_PROFILE_SECONDS=0
@@ -172,6 +173,8 @@ cleanup() {
         echo ""
         echo "Data collected in: $OUTPUT_DIR"
         echo "Tarball created:   ${OUTPUT_DIR}.tar.gz"
+
+        report_missing_utils
     fi
 
     exit 0
@@ -201,7 +204,8 @@ OPTIONS:
     --output DIR         Output directory on local disk, needs 4 GB free
                          (default: /var/tmp/triage-HOSTNAME-YYYYMMDD-HHMMSS)
     --scoutfs-mount PATH ScoutFS mount point (default: auto-detect)
-    --install            Auto-install missing utilities via dnf (requires root)
+    --install            Install missing utilities via dnf before collecting
+                         (requires root; abandoned after 10 minutes)
     --no-pprof           Skip ScoutAM Go profiling (enabled by default)
     --no-sos             Skip SOS report collection (enabled by default)
     --no-perf-top        Skip perf CPU sampling (enabled by default)
@@ -215,7 +219,7 @@ EXAMPLES:
     $(basename "$0") --duration 300            # 5 minute collection
     $(basename "$0") --no-trace --duration 120 # 2 min without scoutfs trace
     $(basename "$0") --scoutfs-mount /mnt/scoutfs
-    $(basename "$0") --install                 # Auto-install missing utilities
+    $(basename "$0") --install                 # Install missing utilities, then collect
     $(basename "$0") --no-pprof                # Skip ScoutAM profiling
     $(basename "$0") --no-sos                  # Skip SOS report (faster)
 
@@ -261,20 +265,36 @@ EOF
     exit 0
 }
 
-# Install missing packages via dnf
+# Package manager used by --install (dnf on RHEL/Rocky 8+,
+# yum on older releases).
+pkg_manager() {
+    if command -v dnf >/dev/null 2>&1; then
+        echo dnf
+    elif command -v yum >/dev/null 2>&1; then
+        echo yum
+    fi
+}
+
+# Install packages with dnf (or yum).
 install_missing_packages() {
-    local packages=("$@")
+    local packages=("$@") pm
     if [[ ${#packages[@]} -eq 0 ]]; then
         return 0
     fi
 
     if [[ $EUID -ne 0 ]]; then
-        echo "ERROR: --install requires root privileges"
+        echo "ERROR: installing utilities requires root privileges"
+        return 1
+    fi
+
+    pm=$(pkg_manager)
+    if [[ -z "$pm" ]]; then
+        echo "ERROR: neither dnf nor yum is available to install: ${packages[*]}"
         return 1
     fi
 
     echo "Installing missing packages: ${packages[*]}"
-    if ! dnf install -y "${packages[@]}"; then
+    if ! "$pm" install -y "${packages[@]}"; then
         echo "ERROR: Failed to install packages"
         return 1
     fi
@@ -292,7 +312,17 @@ util_package() {
         lsscsi)      echo "lsscsi" ;;
         ethtool)     echo "ethtool" ;;
         trace-cmd)   echo "trace-cmd" ;;
+        sos)         echo "sos" ;;
+        curl)        echo "curl" ;;
     esac
+}
+
+# Unique package names for a list of missing commands.
+packages_for() {
+    local u
+    for u in "$@"; do
+        util_package "$u"
+    done | sort -u
 }
 
 # Scan for missing utilities, populating the missing_optional/missing_trace
@@ -309,12 +339,54 @@ scan_missing_utils() {
     if [[ "$PERF_TOP_ENABLED" == true ]]; then
         command -v perf >/dev/null 2>&1 || missing_optional+=("perf")
     fi
+    if [[ "$SOS_ENABLED" == true ]]; then
+        command -v sos >/dev/null 2>&1 || missing_optional+=("sos")
+    fi
+    if [[ "$PPROF_ENABLED" == true || "$SCHEDULER_PROFILE_SECONDS" -gt 0 ]]; then
+        command -v curl >/dev/null 2>&1 || missing_optional+=("curl")
+    fi
 
     # trace-cmd captures the ScoutFS trace, the single most important piece of
     # ScoutFS triage data, so it is tracked and warned about separately.
     if [[ "$TRACE_ENABLED" == true ]]; then
         command -v trace-cmd >/dev/null 2>&1 || missing_trace+=("trace-cmd")
     fi
+}
+
+# Print lines in a box of asterisks, wrapped to fit, so a warning stands
+# out from the collection output.
+box() {
+    local border line
+    border=$(printf '%*s' 65 '' | tr ' ' '*')
+    echo "$border"
+    printf '%s\n' "$@" | fold -s -w 61 | while IFS= read -r line; do
+        printf '* %-61s *\n' "$line"
+    done
+    echo "$border"
+}
+
+# How to install the given missing commands, outside the box so the
+# command can be copied.
+install_hint() {
+    echo "  Install with:  dnf install -y $(packages_for "$@" | paste -sd' ' -)"
+    echo "  Or re-run with: sudo $0 --install"
+}
+
+# End-of-run summary of missing utilities, from missing-utils.txt.  The
+# start-of-run warnings have scrolled away by the time a capture finishes.
+report_missing_utils() {
+    local missing=()
+    [[ -s "$OUTPUT_DIR/missing-utils.txt" ]] || return 0
+    missing=($(sort -u "$OUTPUT_DIR/missing-utils.txt"))
+    echo ""
+    if printf '%s\n' "${missing[@]}" | grep -qx trace-cmd; then
+        box "This capture is incomplete.  Missing utilities: ${missing[*]}" \
+            "The scoutfs trace was NOT collected.  Install the missing utilities and collect again if at all possible."
+    else
+        box "This capture is incomplete.  Missing utilities: ${missing[*]}" \
+            "Their collectors were skipped.  Install them before the next capture."
+    fi
+    install_hint "${missing[@]}"
 }
 
 # Check for utilities.  Nothing here is fatal: the script always collects the
@@ -324,30 +396,23 @@ check_utilities() {
     local missing_optional=() missing_trace=()
     scan_missing_utils
 
-    # Auto-install missing utilities if requested
+    # Auto-install missing utilities if requested.  Runs under a time limit:
+    # on a sick node dnf can stall (unreachable repos, hung storage), and the
+    # capture must still go ahead without the missing tools.
     if [[ "$INSTALL_MISSING" == true && ( ${#missing_optional[@]} -gt 0 || ${#missing_trace[@]} -gt 0 ) ]]; then
-        local packages_to_install=() u
-        for u in "${missing_optional[@]}" "${missing_trace[@]}"; do
-            packages_to_install+=("$(util_package "$u")")
-        done
-        local unique_packages
-        unique_packages=($(printf '%s\n' "${packages_to_install[@]}" | sort -u))
-        if install_missing_packages "${unique_packages[@]}"; then
+        local packages
+        packages=($(packages_for "${missing_optional[@]}" "${missing_trace[@]}"))
+        if step install-utilities "$INSTALL_TIMEOUT_SECS" install_missing_packages "${packages[@]}"; then
             scan_missing_utils
         fi
     fi
 
-    # Warn about missing optional performance collectors
+    # Warn about missing optional performance collectors.  Boxed like the
+    # trace-cmd warning so it stands out from the collection output; the
+    # end-of-run summary repeats it.
     if [[ ${#missing_optional[@]} -gt 0 ]]; then
-        echo "WARNING: Missing optional utilities: ${missing_optional[*]}"
-        echo "  vmstat: dnf install procps-ng"
-        echo "  iostat, sar: dnf install sysstat"
-        echo "  iotop: dnf install iotop"
-        echo "  turbostat: dnf install kernel-tools"
-        echo "  perf: dnf install perf"
-        echo "  lsscsi: dnf install lsscsi"
-        echo "  ethtool: dnf install ethtool"
-        echo "These collectors will be skipped; ScoutFS triage data is still collected."
+        box "WARNING: missing utilities: ${missing_optional[*]}" \
+            "These collectors will be skipped.  ScoutFS triage data is still collected."
         echo ""
 
         # Record missing utilities
@@ -356,16 +421,17 @@ check_utilities() {
 
     # Loudly warn about missing trace-cmd - the most important triage artifact
     if [[ ${#missing_trace[@]} -gt 0 ]]; then
-        echo "*****************************************************************"
-        echo "* trace-cmd is not installed.  The scoutfs trace it captures   *"
-        echo "* is one of the most important parts of the triage data.       *"
-        echo "* Install it with 'dnf install -y trace-cmd' (or re-run with   *"
-        echo "* --install) and collect again if at all possible.             *"
-        echo "*****************************************************************"
-        echo ""
+        box "trace-cmd is not installed.  The scoutfs trace it captures is one of the most important parts of the triage data." \
+            "Install it and collect again if at all possible."
 
         # Append to missing utilities file
         printf '%s\n' "${missing_trace[@]}" >> "$OUTPUT_DIR/missing-utils.txt"
+    fi
+
+    # One install hint covering everything missing, after the warnings.
+    if [[ ${#missing_optional[@]} -gt 0 || ${#missing_trace[@]} -gt 0 ]]; then
+        install_hint "${missing_trace[@]}" "${missing_optional[@]}"
+        echo ""
     fi
 }
 
@@ -1563,8 +1629,7 @@ collect_sos_report() {
     # Check if sos is installed
     if ! command -v sos >/dev/null 2>&1; then
         echo "WARNING: sos command not found, skipping SOS report collection"
-        echo "  Install with: dnf install sos"
-        echo "sos" >> "$OUTPUT_DIR/missing-utils.txt"
+        echo "  Install with: dnf install -y sos"
         return 0
     fi
 
