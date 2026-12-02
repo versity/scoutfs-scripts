@@ -80,7 +80,9 @@ Kernel state is collected first, then fencing config, crashdumps, and the ScoutF
 | `scsi-stats-start.txt` / `scsi-stats-end.txt` | Tape drive I/O stats (`/sys/class/scsi_tape/stN/stats`) and per-SCSI-device request/done/error/timeout counts |
 | `crash_ls.txt` | Inventory of `/var/crash` crashdumps (`find /var/crash -ls`) |
 | `samcli.txt` | `samcli scheduler`, `samcli scheduler -d`, `samcli catalog`, `samcli catalog pool` |
-| `fc-stats-start.txt` / `fc-stats-end.txt` | FC host statistics from `/sys/class/fc_host/` |
+| `fc-stats-start.txt` / `fc-stats-end.txt` | FC host statistics from `/sys/class/fc_host/` (raw, hex) |
+| `nfsd-stats-start.txt` / `nfsd-stats-end.txt` | `/proc/net/rpc/nfsd` NFS server op counts, nfsd thread count and `pool_stats`, with a timestamp |
+| `nfsd-clients.txt` | Connected NFSv4 clients (`/proc/fs/nfsd/clients/*/info`), `exportfs -v` |
 | `sys_block_settings.csv` | Block device queue settings (max_sectors_kb, nr_requests, scheduler, etc.) |
 | `device-hierarchy.txt` | lsblk, mdadm, dmsetup, multipath topology |
 | `ps-auxf.txt` / `top.txt` | Running processes |
@@ -121,7 +123,8 @@ Kernel state is collected first, then fencing config, crashdumps, and the ScoutF
 |---|---|
 | `vmstat-delta.txt` | Key page cache metrics (refaults, reclaim, faults, dirty, writeback) |
 | `scoutfs-counters-delta.txt` | Non-zero ScoutFS counter changes, per filesystem |
-| `fc-stats-delta.txt` | Non-zero FC host statistic changes |
+| `fc-stats-delta.txt` | Non-zero FC host statistic changes, decoded from hex; unsupported stats (`0xffffffffffffffff`) skipped, 32-bit counter wraps corrected and marked |
+| `nfsd-stats-delta.txt` | Per-op NFS server deltas and rates (v3 and v4), sorted by count, plus the COMMIT:WRITE ratio |
 | `net-counters-delta.txt` | Non-zero TCP/IP counter changes (retransmits, drops, resets) |
 | `scsi-stats-delta.txt` | Non-zero tape and SCSI device counter changes |
 
@@ -174,6 +177,7 @@ Press `Ctrl+C` to stop collection early -- end snapshots and the tarball are sti
 - **Cross-node timing:** check `time-sync.txt` on each node before lining up logs.
 - **Tape errors:** `scsi-stats-delta.txt` for `ioerr_cnt` / `iotmo_cnt` changes.
 - **FC issues:** `fc-stats-delta.txt` shows link failures, CRC errors, and credit stalls.
+- **NFS-driven commits:** `nfsd-stats-delta.txt` ends with the COMMIT:WRITE ratio. Each NFS COMMIT is an fsync that can force a ScoutFS transaction commit; compare with `trans_commit_fsync` in `scoutfs-counters-delta.txt`. A ratio well above 1 means clients are sending far more COMMITs than writes, and every writer then waits on commits. Stable (FILE_SYNC) WRITEs are fsynced by nfsd too but count only as WRITEs (a client flushing a file that fits in one WRITE sends it stable instead of following it with a COMMIT), so a high `trans_commit_fsync` with few COMMITs points at stable writes: `sync` mounts, `O_SYNC`/`O_DIRECT` writers, or small fsynced files.
 - **ScoutFS hangs:** Start with `dstate-stacks.txt` / `sysrq-w.log` for blocked tasks and the debugfs `server_locks` / `client_locks` files for lock state. Compare across `hang-samples/`: the same tasks waiting on the same locks in every sample is a deadlock; changing state is slow progress. A `Send-Q` in `hang-samples/*/ss.txt` that never drains points at the network. `steps.log` and `hung-commands.txt` show which collection steps blocked.
 - **ScoutAM hangs:** Goroutine dumps in `pprof/` show where Go threads are blocked. Kernel stacks in `scoutamd-threads/stacks.txt` show where kernel threads are stuck.
 - **Scheduler state:** `samcli.txt` shows current scheduler and catalog state at time of capture.
