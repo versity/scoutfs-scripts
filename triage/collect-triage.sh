@@ -247,6 +247,8 @@ OUTPUT:
     - meminfo/vmstat snapshots (start/end/delta)
     - scoutfs counters (start/end/delta)
     - fc-stats-start.txt, fc-stats-end.txt, fc-stats-delta.txt (FC host stats)
+    - nfsd-stats-start/end/delta.txt (NFS server op counts, incl. the
+      COMMIT:WRITE ratio), nfsd-clients.txt (connected NFSv4 clients)
     - sys_block_settings.csv (block device queue settings)
     - device-hierarchy.txt (MDRAID, DM, multipath topology)
     - ps-auxf.txt, top.txt (running processes)
@@ -547,6 +549,10 @@ collect_start_snapshots() {
     # FC host statistics
     step "fc stats" 30 collect_fc_stats "$OUTPUT_DIR/fc-stats-start.txt"
 
+    # NFS server op counts and connected clients
+    step "nfsd stats" 10 snapshot_nfsd_stats > "$OUTPUT_DIR/nfsd-stats-start.txt"
+    step "nfsd clients" 30 collect_nfsd_clients > "$OUTPUT_DIR/nfsd-clients.txt" 2>&1
+
     # Process info
     step "process info" 60 collect_process_info > "$OUTPUT_DIR/process-info.txt" 2>&1
 
@@ -591,6 +597,9 @@ collect_end_snapshots() {
     # FC host statistics
     step "fc stats (end)" 30 collect_fc_stats "$OUTPUT_DIR/fc-stats-end.txt"
 
+    # NFS server op counts
+    step "nfsd stats (end)" 10 snapshot_nfsd_stats > "$OUTPUT_DIR/nfsd-stats-end.txt"
+
     # Network, memory pressure, SCSI/tape
     step "network (end)" 60 collect_network end > "$OUTPUT_DIR/network-end.txt" 2>&1
     step "net counters (end)" 10 snapshot_net_counters > "$OUTPUT_DIR/net-counters-end.txt"
@@ -621,6 +630,14 @@ calculate_deltas() {
             "$OUTPUT_DIR/fc-stats-start.txt" \
             "$OUTPUT_DIR/fc-stats-end.txt" \
             "$OUTPUT_DIR/fc-stats-delta.txt"
+    fi
+
+    # NFS server op counts delta
+    if grep -qs '^epoch' "$OUTPUT_DIR/nfsd-stats-start.txt" && grep -qs '^epoch' "$OUTPUT_DIR/nfsd-stats-end.txt"; then
+        calculate_nfsd_delta \
+            "$OUTPUT_DIR/nfsd-stats-start.txt" \
+            "$OUTPUT_DIR/nfsd-stats-end.txt" \
+            > "$OUTPUT_DIR/nfsd-stats-delta.txt"
     fi
 
     # TCP/IP counters delta (retransmits, drops, resets)
@@ -739,44 +756,128 @@ calculate_fc_delta() {
     echo "#   fcp_input/output_megabytes - throughput" >> "$output_file"
     echo "#   fcp_packet_aborts, fcp_frame_alloc_failures - resource issues" >> "$output_file"
     echo "#   fpin_cn_credit_stall - flow control stalls (performance killer)" >> "$output_file"
+    echo "#   fpin_li_* - link integrity events reported by the fabric" >> "$output_file"
     echo "#" >> "$output_file"
+    echo "# Values are decoded from hex.  Stats the HBA does not support" >> "$output_file"
+    echo "# (0xffffffffffffffff) are skipped." >> "$output_file"
 
-    local current_host=""
+    # One pass over both files.  /sys/class/fc_host/*/statistics/* are hex
+    # (0x1f40), which a decimal-only check silently drops, and
+    # 0xffffffffffffffff means the driver doesn't support that stat.  awk
+    # numbers are doubles, exact to 2^53, far beyond these counters' deltas.
+    awk '
+        function val(s,    i, c, v) {
+            if (s ~ /^0x[0-9a-fA-F]+$/) {
+                if (tolower(s) == "0xffffffffffffffff") return ""
+                v = 0
+                for (i = 3; i <= length(s); i++) {
+                    c = index("0123456789abcdef", tolower(substr(s, i, 1))) - 1
+                    v = v * 16 + c
+                }
+                return v
+            }
+            if (s ~ /^-?[0-9]+$/) return s + 0
+            return ""
+        }
+        /^=== host[0-9]+ ===/ {
+            host = $2
+            if (NR != FNR) hosts[++nhosts] = host
+            next
+        }
+        /^#/ || NF < 2 { next }
+        NR == FNR { v = val($2); if (v != "") start[host, $1] = v; next }
+        {
+            v = val($2)
+            if (v == "" || !((host, $1) in start)) next
+            d = v - start[host, $1]
+            note = ""
+            # Some HBAs keep 32-bit frame counters that wrap during a run.
+            if (d < 0 && start[host, $1] < 4294967296 && v < 4294967296) {
+                d += 4294967296; note = "  (32-bit wrap)"
+            } else if (d < 0) {
+                note = "  (counter reset?)"
+            }
+            if (d != 0) out[host] = out[host] sprintf("%-40s %15.0f%s\n", $1, d, note)
+        }
+        END {
+            for (i = 1; i <= nhosts; i++) {
+                printf "\n=== %s ===\n%s", hosts[i], out[hosts[i]]
+            }
+        }
+    ' "$start_file" "$end_file" >> "$output_file"
+}
 
-    while IFS= read -r line; do
-        # Check for host header
-        if [[ "$line" =~ ^===\ (host[0-9]+)\ === ]]; then
-            current_host="${BASH_REMATCH[1]}"
-            echo "" >> "$output_file"
-            echo "=== $current_host ===" >> "$output_file"
-            continue
-        fi
+# NFS server op counts.  /proc/net/rpc/nfsd is cumulative since nfsd started;
+# the epoch line lets the delta report per-second rates.
+snapshot_nfsd_stats() {
+    [[ -r /proc/net/rpc/nfsd ]] || { echo "# /proc/net/rpc/nfsd not present (nfsd not running)"; return 0; }
+    echo "epoch $(date +%s)"
+    cat /proc/net/rpc/nfsd
+    [[ -r /proc/fs/nfsd/threads ]] && echo "nfsd_threads $(cat /proc/fs/nfsd/threads)"
+    if [[ -r /proc/fs/nfsd/pool_stats ]]; then
+        echo "# pool_stats"
+        sed 's/^/pool_stats /' /proc/fs/nfsd/pool_stats
+    fi
+    return 0
+}
 
-        # Skip comments and empty lines
-        [[ "$line" =~ ^# ]] && continue
-        [[ -z "$line" ]] && continue
+# Connected NFSv4 clients (address, client name, minor version).  Per-client
+# op counts aren't exported by nfsd; this names who is connected so their
+# mountstats can be checked.
+collect_nfsd_clients() {
+    echo "# NFSv4 clients - $(date)"
+    local d
+    for d in /proc/fs/nfsd/clients/*/; do
+        [[ -r "$d/info" ]] || continue
+        echo "=== $(basename "$d") ==="
+        bounded 5 cat "$d/info"
+    done
+    echo
+    echo "=== exportfs -v ==="
+    bounded 10 exportfs -v
+}
 
-        # Parse stat line: stat_name value
-        local stat_name start_val
-        stat_name=$(echo "$line" | awk '{print $1}')
-        start_val=$(echo "$line" | awk '{print $2}')
-
-        [[ -z "$stat_name" || -z "$start_val" ]] && continue
-
-        # Find matching end value for this host and stat
-        local end_val
-        end_val=$(awk -v host="$current_host" -v stat="$stat_name" '
-            /^=== / { current_host = $2 }
-            current_host == host && $1 == stat { print $2 }
-        ' "$end_file")
-
-        if [[ -n "$end_val" && "$start_val" =~ ^-?[0-9]+$ && "$end_val" =~ ^-?[0-9]+$ ]]; then
-            local delta=$((end_val - start_val))
-            if [[ $delta -ne 0 ]]; then
-                printf "%-40s %15d\n" "$stat_name" "$delta" >> "$output_file"
-            fi
-        fi
-    done < "$start_file"
+# Per-op deltas of /proc/net/rpc/nfsd with op names, per-second rates and
+# the COMMIT:WRITE ratio.  A ratio well above 1 means clients send more
+# COMMITs than WRITEs; each COMMIT is an fsync that can force a ScoutFS
+# transaction commit.
+calculate_nfsd_delta() {
+    awk '
+        BEGIN {
+            n = split("null getattr setattr lookup access readlink read write create mkdir symlink mknod remove rmdir rename link readdir readdirplus fsstat fsinfo pathconf commit", p3)
+            for (i = 1; i <= n; i++) name["proc3", i - 1] = p3[i]
+            n = split("op0 op1 op2 access close commit create delegpurge delegreturn getattr getfh link lock lockt locku lookup lookupp nverify open openattr open_confirm open_downgrade putfh putpubfh putrootfh read readdir readlink remove rename renew restorefh savefh secinfo setattr setclientid setclientid_confirm verify write release_lockowner backchannel_ctl bind_conn_to_session exchange_id create_session destroy_session free_stateid get_dir_delegation getdeviceinfo getdevicelist layoutcommit layoutget layoutreturn secinfo_no_name sequence set_ssv test_stateid want_delegation destroy_clientid reclaim_complete allocate copy copy_notify deallocate io_advise layouterror layoutstats offload_cancel offload_status read_plus seek write_same clone getxattr setxattr listxattrs removexattr", p4)
+            for (i = 1; i <= n; i++) name["proc4ops", i - 1] = p4[i]
+        }
+        $1 == "epoch" { t[NR == FNR] = $2; next }
+        $1 == "proc3" || $1 == "proc4ops" {
+            # "proc3 22 v0 v1 ...": $2 is the field count
+            for (i = 3; i <= NF; i++) {
+                k = $1 SUBSEP (i - 3)
+                if (NR == FNR) s[k] = $i
+                else if (k in s && $i - s[k] != 0) d[k] = $i - s[k]
+            }
+            next
+        }
+        $1 == "io" || $1 == "rc" || $1 == "th" || $1 == "nfsd_threads" { if (NR != FNR) last[$1] = $0 }
+        END {
+            secs = t[0] - t[1]
+            printf "# nfsd op deltas (end - start) over %d s\n#\n", secs
+            if (secs <= 0) secs = 1
+            cmd = "sort -k3,3nr"
+            for (k in d) {
+                split(k, kk, SUBSEP)
+                op = ((k in name) ? name[k] : "op" kk[2])
+                printf "%-9s %-22s %15d %12.1f/s\n", kk[1], op, d[k], d[k] / secs | cmd
+            }
+            close(cmd)
+            c3 = d["proc3", 21]; w3 = d["proc3", 7]; c4 = d["proc4ops", 5]; w4 = d["proc4ops", 38]
+            printf "#\n# COMMIT:WRITE  v3 %d:%d", c3, w3; if (w3) printf " (%.1f)", c3 / w3
+            printf "  v4 %d:%d", c4, w4; if (w4) printf " (%.1f)", c4 / w4
+            printf "\n"
+            for (k in last) print "# end " last[k]
+        }
+    ' "$1" "$2"
 }
 
 # Collect device hierarchy (MDRAID, DM, block devices)
