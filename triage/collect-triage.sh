@@ -15,6 +15,7 @@ set -o pipefail
 # Default values
 DURATION=60
 TRACE_ENABLED=true
+TRACE_ALL=false
 OUTPUT_DIR=""
 SCOUTFS_MOUNT=""
 INSTALL_MISSING=false
@@ -52,8 +53,8 @@ bounded() {
 
 # Run one collection step under bounded() and record it in steps.log with
 # start/end times and exit status (124 = abandoned), so a capture that stops
-# early shows which step it stopped in.  zib/20261106: vers06's capture lost
-# its debugfs and fencing config with nothing to say why.
+# early shows which step it stopped in (a capture on a wedged node once lost
+# its debugfs and fencing config with nothing to say why).
 step() {
     local name="$1" secs="$2"; shift 2
     local t0=$SECONDS rc
@@ -98,8 +99,8 @@ check_space() {
 # Background disk-space watchdog, started with the trace and running for the
 # whole capture.  The main loop's check_space only starts after the start
 # snapshots, which can take minutes; a busy node's scoutfs trace can fill
-# the disk well before that (zib/20261109: vers06 wrote 31 GB of trace in
-# about two minutes, and the merge into trace.dat then failed).
+# the disk well before that (one busy node wrote 31 GB of trace in about two
+# minutes, and the merge into trace.dat then failed).
 #
 # Stops the trace while there is still room to merge it: trace-cmd copies
 # its per-CPU files into trace.dat, so it needs about their size again.
@@ -201,6 +202,12 @@ OPTIONS:
     --trace-max-mb N     Cap the scoutfs trace at N MB (default: 1/4 of free
                          space, at most 4096).  The most recent events are
                          kept once the cap is reached.
+    --trace-all          Trace every scoutfs event.  By default the btree
+                         walk, extent and per-block lookup events are left
+                         out: they are about 70% of the trace on a busy node,
+                         so leaving them out lets the same cap cover about
+                         three times as long.  Disk use is the same either
+                         way (the cap bounds it).
     --output DIR         Output directory on local disk, needs 4 GB free
                          (default: /var/tmp/triage-HOSTNAME-YYYYMMDD-HHMMSS)
     --scoutfs-mount PATH ScoutFS mount point (default: auto-detect)
@@ -254,6 +261,7 @@ OUTPUT:
     - ps-auxf.txt, top.txt (running processes)
     - dmesg.log, sysrq-w.log, sysrq-t.log, sysrq-l.log (kernel logs and stack traces)
     - dstate-stacks.txt (kernel stacks of D-state tasks, from /proc)
+    - task-stacks.txt (kernel stacks and states of all tasks, from /proc)
     - process-info.txt (scoutamd state)
     - scoutfs-statfs.txt (scoutfs statfs for every scoutfs mount)
     - pprof/ (goroutine dumps every 10s; heap, block, mutex once at start)
@@ -980,36 +988,67 @@ collect_kernel_state() {
 
     # sysrq triggers require root - dump kernel stacks to dmesg
     if [[ $EUID -eq 0 ]]; then
-        # Kernel stacks of every D-state task, read straight from /proc so
-        # they cannot be lost to a wrapped dmesg ring buffer.
+        # Kernel stacks of every D-state task, and of every task, read
+        # straight from /proc so they cannot be lost to a wrapped dmesg ring
+        # buffer.  sysrq-t goes through that buffer and loses most of a large
+        # node's tasks (one 256-CPU NFS server kept 503 of about 3,600, and
+        # none of its 384 nfsd threads).  task-stacks.txt is a few MB.
         bounded 120 collect_dstate_stacks > "$OUTPUT_DIR/dstate-stacks.txt" 2>&1
+        bounded 180 collect_task_stacks > "$OUTPUT_DIR/task-stacks.txt" 2>&1
 
-        # Clear dmesg to isolate sysrq output
-        dmesg --clear 2>/dev/null
+        # Each sysrq dump is cut from the kernel log at a marker instead of
+        # clearing the log first: dmesg --clear also emptied the sosreport's
+        # later copy of it (its dmesg began at the sysrq-l dump).
 
         # Stack traces for blocked (D state) tasks only - small enough not
         # to wrap the ring buffer, so capture it before the full 't' dump.
-        echo w > /proc/sysrq-trigger 2>/dev/null
-        sleep 1
-        dmesg -T > "$OUTPUT_DIR/sysrq-w.log" 2>&1
-        dmesg --clear 2>/dev/null
+        sysrq_dump w "$OUTPUT_DIR/sysrq-w.log"
 
-        # Stack traces for all tasks
-        echo t > /proc/sysrq-trigger 2>/dev/null
-        sleep 1
-        dmesg -T > "$OUTPUT_DIR/sysrq-t.log" 2>&1
-
-        # Clear again
-        dmesg --clear 2>/dev/null
+        # Stack traces for all tasks (may wrap the ring buffer; see
+        # task-stacks.txt for the complete set)
+        sysrq_dump t "$OUTPUT_DIR/sysrq-t.log"
 
         # Stack traces for all running tasks
-        echo l > /proc/sysrq-trigger 2>/dev/null
-        sleep 1
-        dmesg -T > "$OUTPUT_DIR/sysrq-l.log" 2>&1
+        sysrq_dump l "$OUTPUT_DIR/sysrq-l.log"
     else
         echo "# Skipped - requires root" > "$OUTPUT_DIR/sysrq-t.log"
         echo "# Skipped - requires root" > "$OUTPUT_DIR/sysrq-l.log"
     fi
+}
+
+# Trigger one sysrq dump and write the kernel log lines logged after a marker
+# written just before it.  If the dump wrapped the ring buffer past the
+# marker, the whole buffer is written (it then holds only the dump).
+sysrq_dump() {
+    local key="$1" out="$2" marker log
+    marker="collect-triage: sysrq-$key $$ $(date +%s%N)"
+    echo "$marker" > /dev/kmsg 2>/dev/null
+    echo "$key" > /proc/sysrq-trigger 2>/dev/null
+    sleep 1
+    log=$(dmesg -T 2>&1)
+    if grep -qF "$marker" <<< "$log"; then
+        awk -v m="$marker" 'found { print } index($0, m) { found = 1 }' <<< "$log" > "$out"
+    else
+        printf '%s\n' "$log" > "$out"
+    fi
+}
+
+# Print the kernel stack of every task, with its state.  Same format as
+# dstate-stacks.txt plus state=.  Uses only /proc.
+collect_task_stacks() {
+    echo "# Kernel stacks of all tasks - $(date)"
+    local stat st tdir comm wchan
+    for stat in /proc/[0-9]*/task/[0-9]*/stat; do
+        { read -r st < "$stat"; } 2>/dev/null || continue
+        st=${st##*) }
+        tdir=${stat%/stat}
+        comm=""; wchan=""
+        { read -r comm < "$tdir/comm"; } 2>/dev/null
+        { read -r wchan < "$tdir/wchan"; } 2>/dev/null
+        echo "=== ${tdir#/proc/} comm=$comm wchan=$wchan state=${st%% *} ==="
+        cat "$tdir/stack" 2>/dev/null
+        echo ""
+    done
 }
 
 # Print the kernel stack of every task in uninterruptible (D) sleep.
@@ -1107,6 +1146,43 @@ TRACE_CMD_PID=""
 # the trace covers the end of the run.
 TRACE_MAX_MB=""
 
+# The highest-volume scoutfs events, left out unless --trace-all.  On a
+# 256-CPU NFS server under write load they were 70% of a 5.2 GB trace
+# report: scoutfs_btree_walk 25%, the extent operations 24%, the per-block
+# lookups (get_block, data_get_block_found/_mapped) 20%.  trace-cmd keeps each
+# CPU's newest events once its share of the cap is full, so the 3.5 GB cap
+# held only the last 164 s of a 373 s recording, and no moment was covered by
+# every CPU.  Commit, transaction, lock, block I/O, data wait, quorum and
+# network events are kept.
+TRACE_EXCLUDE_EVENTS=(
+    scoutfs_btree_walk
+    scoutfs_ext_op_next scoutfs_ext_next scoutfs_ext_op_insert scoutfs_ext_op_remove
+    scoutfs_ext_insert scoutfs_ext_set scoutfs_ext_remove
+    scoutfs_get_block scoutfs_data_get_block_found scoutfs_data_get_block_mapped
+)
+
+# trace-cmd record event arguments, one per line.  Only events this module
+# has are excluded: naming one it lacks could stop trace-cmd from starting.
+trace_event_args() {
+    local dir="" d ev
+    local -a excl=()
+    # printf, not echo: echo takes "-e" and "-v" as its own options.
+    printf '%s\n' -e 'scoutfs:*'
+    [[ "$TRACE_ALL" == true ]] && return 0
+    for d in /sys/kernel/tracing/events/scoutfs /sys/kernel/debug/tracing/events/scoutfs; do
+        [[ -d "$d" ]] && { dir="$d"; break; }
+    done
+    [[ -n "$dir" ]] || return 0
+    for ev in "${TRACE_EXCLUDE_EVENTS[@]}"; do
+        [[ -d "$dir/$ev" ]] && excl+=("$ev")
+    done
+    (( ${#excl[@]} )) || return 0
+    printf '%s\n' -v
+    for ev in "${excl[@]}"; do
+        printf '%s\n' -e "scoutfs:$ev"
+    done
+}
+
 trace_cpu_kb() {
     local ncpu kb
     ncpu=$(getconf _NPROCESSORS_CONF 2>/dev/null || nproc)
@@ -1128,14 +1204,17 @@ start_trace() {
     # covers the whole capture however long the start snapshots take.  The
     # sleep is only a backstop if the script dies without stopping it.
     if command -v trace-cmd >/dev/null 2>&1; then
-        local cpu_kb
+        local cpu_kb excluded
+        local -a ev_args
         cpu_kb=$(trace_cpu_kb)
+        mapfile -t ev_args < <(trace_event_args)
+        excluded=$(printf '%s\n' "${ev_args[@]}" | grep -c '^scoutfs:scoutfs_')
         (
             cd "$OUTPUT_DIR" || exit 1
-            exec trace-cmd record -m "$cpu_kb" -e "scoutfs:*" sleep $((DURATION + 3600))
+            exec trace-cmd record -m "$cpu_kb" "${ev_args[@]}" sleep $((DURATION + 3600))
         ) < /dev/null > "$OUTPUT_DIR/trace-cmd.log" 2>&1 &
         TRACE_CMD_PID=$!
-        echo "$(date '+%F %T') trace-cmd started: cap ${TRACE_MAX_MB} MB (${cpu_kb} KB per CPU)" >> "$OUTPUT_DIR/steps.log"
+        echo "$(date '+%F %T') trace-cmd started: cap ${TRACE_MAX_MB} MB (${cpu_kb} KB per CPU), ${excluded} high-volume event(s) excluded: ${ev_args[*]}" >> "$OUTPUT_DIR/steps.log"
         echo "trace-cmd recording ScoutFS events (cap ${TRACE_MAX_MB} MB)"
     fi
 }
@@ -1190,8 +1269,8 @@ PERF_TOP_PID=""
 
 # perf top is interactive: run in the background with no terminal it reads
 # EOF from stdin and redraws its key-help screen in a tight loop, which wrote
-# 2.8 GB in 30s on a 2-CPU test VM and 30 GB on vers06, filling /var/tmp
-# (zib/20261106).  Instead, sample every few seconds with perf record and
+# 2.8 GB in 30s on a 2-CPU test VM and 30 GB on a production node, filling
+# /var/tmp.  Instead, sample every few seconds with perf record and
 # append the top of perf report: the same "what is on CPU" view, a few KB per
 # sample.
 PERF_SAMPLE_SECS=5
@@ -1804,6 +1883,10 @@ parse_args() {
                 ;;
             --no-trace)
                 TRACE_ENABLED=false
+                shift
+                ;;
+            --trace-all)
+                TRACE_ALL=true
                 shift
                 ;;
             --trace-max-mb)
