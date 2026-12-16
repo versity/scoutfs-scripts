@@ -43,6 +43,7 @@ dnf install -y trace-cmd perf kernel-tools sysstat iotop procps-ng lsscsi ethtoo
 | `--duration SECONDS` | Collection duration (default: 60). Tape ops may need 300-600s. |
 | `--trace` | Enable trace-cmd for ScoutFS kernel events (**default on**). |
 | `--trace-max-mb N` | Cap the ScoutFS trace at N MB (default: 1/4 of free space, at most 4096). Once reached, the most recent events are kept. |
+| `--trace-all` | Trace every ScoutFS event. By default the btree walk, extent and per-block lookup events are left out: on a busy node they are about 70% of the trace, so leaving them out lets the same cap cover about three times as long. Disk use is the same either way. |
 | `--no-trace` | Disable the ScoutFS trace (one of the most important triage artifacts; only skip if trace-cmd is unavailable). |
 | `--output DIR` | Output directory; use local disk, not a ScoutFS mount (default: `/var/tmp/triage-HOSTNAME-YYYYMMDD-HHMMSS`) |
 | `--scoutfs-mount PATH` | ScoutFS mount point (default: auto-detect from `/proc/mounts`) |
@@ -90,8 +91,9 @@ Kernel state is collected first, then fencing config, crashdumps, and the ScoutF
 | `scoutfs-statfs.txt` | `scoutfs statfs -p` for every scoutfs mount |
 | `dmesg.log` | Kernel message buffer |
 | `dstate-stacks.txt` | Kernel stacks of every task in D state, read from `/proc` (root) |
+| `task-stacks.txt` | Kernel stack, state and wait channel of every task, read from `/proc` (root; a few MB) |
 | `sysrq-w.log` | Kernel stack traces of blocked (D state) tasks |
-| `sysrq-t.log` / `sysrq-l.log` | Kernel stack traces (all tasks, and running tasks per CPU) |
+| `sysrq-t.log` / `sysrq-l.log` | Kernel stack traces (all tasks, and running tasks per CPU). sysrq-t goes through the kernel log buffer and keeps only part of a large node's tasks; `task-stacks.txt` has them all. Each dump is cut from the kernel log at a marker, so the log is no longer cleared and the sosreport's copy keeps its history. |
 | `scoutamd-threads/` | Kernel stacks, syscalls, memory maps, FDs for scoutamd threads |
 
 ### Continuous collectors (run for duration)
@@ -148,9 +150,9 @@ Every collection step runs with a time limit. A command stuck in uninterruptible
 
 ## Disk space
 
-On a busy node the ScoutFS trace alone can write hundreds of MB per second (zib/20261109: 31 GB in about two minutes on a 96-CPU node), so the capture limits its own disk use:
+On a busy node the ScoutFS trace alone can write hundreds of MB per second (31 GB in about two minutes on one 96-CPU node), so the capture limits its own disk use:
 
-- The trace is capped with trace-cmd's per-CPU `-m` limit at `--trace-max-mb` (default 1/4 of free space, at most 4 GB). Past the cap the oldest events are dropped, so the trace keeps the end of the capture.
+- The trace is capped with trace-cmd's per-CPU `-m` limit at `--trace-max-mb` (default 1/4 of free space, at most 4 GB). Past the cap the oldest events are dropped, so the trace keeps the end of the capture. Each CPU has its own share, so on a busy many-CPU node the CPUs' traces start at different times; leaving out the highest-volume events (the default; `--trace-all` keeps them) makes the same cap cover more of the capture without using more disk.
 - A background watchdog checks free space every 2s from the start of the run. If free space, less what trace-cmd needs to merge its per-CPU files, drops below 1 GB, it stops the trace early so the merge still fits.
 - Once space is low, perf sampling, the continuous collectors, hang samples and the sosreport are stopped or skipped. `steps.log` records when and why.
 
